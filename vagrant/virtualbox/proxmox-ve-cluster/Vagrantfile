@@ -1,72 +1,51 @@
-# -*- mode: ruby -*-
-# vi: set ft=ruby :
-
-# --- PARAMÈTRES À ADAPTER À VOTRE RÉSEAU ---
-SUBNET_PREFIX = "192.168.1"    # Remplacez par le début de votre réseau (ex: 192.168.0 ou 10.0.0)
-START_IP      = 51             # Les nœuds auront les IP .51, .52 et .53
-NODE_COUNT    = 3              # Nombre de nœuds (1 pour solo, 3 pour cluster)
-CLUSTER_NAME  = "pve-lab"      # Nom du cluster Proxmox
-RAM_MB        = 4096           # 4096 Mo (4 Go) par nœud minimum
-VCPUS         = 2              # Nombre de vCPU par nœud
-CEPH_DISK_GB  = 20             # Taille du 2e disque virtuel (en Go) pour Ceph/ZFS
-ROOT_PASSWORD = "proxmox"      # Mot de passe root pour l'interface web (https://IP:8006)
-# ------------------------------------------
-
 Vagrant.configure("2") do |config|
   config.vm.box = "bento/debian-12"
-  config.vm.synced_folder ".", "/vagrant", disabled: true
 
-  master_ip = "#{SUBNET_PREFIX}.#{START_IP}"
+  NODES = [
+    { name: "pve-01", ip: "192.168.1.51", ram: "4096", cpus: 2, is_master: true },
+    { name: "pve-02", ip: "192.168.1.52", ram: "4096", cpus: 2, is_master: false },
+    { name: "pve-03", ip: "192.168.1.53", ram: "4096", cpus: 2, is_master: false }
+  ]
 
-  (1..NODE_COUNT).each do |i|
-    node_name = "pve-0#{i}"
-    node_ip   = "#{SUBNET_PREFIX}.#{START_IP + i - 1}"
+  NODES.each do |node|
+    config.vm.define node[:name] do |subconfig|
+      subconfig.vm.hostname = "#{node[:name]}.lab.local"
+      
+      # Réseau en mode Pont (Bridged) sur votre réseau local
+      subconfig.vm.network "public_network", ip: node[:ip]
 
-    config.vm.define node_name do |node|
-      node.vm.hostname = "#{node_name}.lab.local"
-
-      # Réseau en mode Pont (Bridged) avec IP fixe
-      node.vm.network "public_network", ip: node_ip
-
-      # Configuration spécifique VirtualBox
-      node.vm.provider "virtualbox" do |vb|
-        vb.name   = node_name
-        vb.memory = RAM_MB
-        vb.cpus   = VCPUS
+      subconfig.vm.provider "virtualbox" do |vb|
+        vb.name = node[:name]
+        vb.memory = node[:ram]
+        vb.cpus = node[:cpus]
 
         # 1. Activer la virtualisation imbriquée (VT-x / AMD-V)
         vb.customize ["modifyvm", :id, "--nested-hw-virt", "on"]
 
-        # 2. Autoriser le mode promiscuité sur la carte pontée (nic2)
-        # Indispensable pour que les VM/conteneurs à l'intérieur de Proxmox accèdent au réseau
+        # 2. Autoriser le mode promiscuité sur l'interface bridged (obligatoire pour vmbr0)
         vb.customize ["modifyvm", :id, "--nicpromisc2", "allow-all"]
 
-        # 3. Création et attachement du 2e disque virtuel (.vdi) pour Ceph / ZFS
-        disk_path = File.expand_path("./disks/#{node_name}-osd.vdi")
+        # 3. Créer et attacher le disque secondaire de 50 Go (.vdi) pour Ceph/ZFS
+        disk_path = File.expand_path("./disks/#{node[:name]}_storage.vdi")
         unless File.exist?(disk_path)
-          require 'fileutils'
-          FileUtils.mkdir_p("./disks")
-          vb.customize ["createmedium", "disk", "--filename", disk_path, "--size", (CEPH_DISK_GB * 1024).to_s, "--format", "VDI"]
+          FileUtils.mkdir_p(File.dirname(disk_path))
+          vb.customize ["createmedium", "disk", "--filename", disk_path, "--size", 51200]
         end
-
-        # Attache le disque sur le contrôleur SATA de la box bento/debian-12
-        vb.customize ["storageattach", :id, "--storagectl", "SATA Controller", "--port", "1", "--device", "0", "--type", "hdd", "--medium", disk_path]
+        vb.customize ["storageattach", :id, "--storagectl", "SATA Controller", "--port", 1, "--device", 0, "--type", "hdd", "--medium", disk_path]
       end
 
-      # Étape 1 : Installation des paquets Proxmox VE
-      node.vm.provision "shell",
+      # Étape 1 : Installation de Proxmox VE + configuration vmbr0
+      subconfig.vm.provision "shell",
         path: "install_proxmox_ve.sh",
-        args: [node_name, SUBNET_PREFIX, START_IP.to_s, NODE_COUNT.to_s, ROOT_PASSWORD]
+        args: [node[:name], node[:ip], "192.168.1.1", "proxmox"]
 
-      # Étape 2 : Redémarrage sur le noyau Proxmox
-      node.vm.provision "shell", inline: "reboot", reboot: true
+      # Étape 2 : Redémarrage pour charger le noyau Proxmox et activer vmbr0
+      subconfig.vm.provision "shell", inline: "reboot", reboot: true
 
-      # Étape 3 : Création et jonction au cluster (uniquement si NODE_COUNT > 1)
-      if NODE_COUNT > 1
-        node.vm.provision "shell",
-          path: "setup_cluster.sh",
-          args: [i.to_s, master_ip, CLUSTER_NAME, ROOT_PASSWORD]
-      end
+      # Étape 3 : Création et jonction automatique du cluster
+      subconfig.vm.provision "shell",
+        path: "setup_cluster.sh",
+        args: [node[:name], node[:ip], "192.168.1.51", "proxmox", node[:is_master].to_s]
     end
   end
 end
