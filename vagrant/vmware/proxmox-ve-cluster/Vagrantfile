@@ -1,0 +1,65 @@
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+
+# --- PARAMÈTRES À ADAPTER À VOTRE RÉSEAU ---
+SUBNET_PREFIX = "192.168.1"    # Remplacez par le début de votre réseau (ex: 192.168.0 ou 10.0.0)
+START_IP      = 51             # Les nœuds auront les IP .51, .52 et .53
+NODE_COUNT    = 3              # Nombre de nœuds (1 pour solo, 3 pour cluster)
+CLUSTER_NAME  = "pve-lab"      # Nom du cluster Proxmox
+RAM_MB        = 4096           # 4096 Mo (4 Go) par nœud minimum
+VCPUS         = 2              # Nombre de vCPU par nœud
+CEPH_DISK_GB  = 20             # Taille du 2e disque virtuel (pour Ceph/ZFS)
+ROOT_PASSWORD = "proxmox"      # Mot de passe root pour l'interface web (https://IP:8006)
+# ------------------------------------------
+
+Vagrant.configure("2") do |config|
+  config.vm.box = "bento/debian-12"
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+
+  master_ip = "#{SUBNET_PREFIX}.#{START_IP}"
+
+  (1..NODE_COUNT).each do |i|
+    node_name = "pve-0#{i}"
+    node_ip   = "#{SUBNET_PREFIX}.#{START_IP + i - 1}"
+
+    config.vm.define node_name do |node|
+      node.vm.hostname = "#{node_name}.lab.local"
+      node.vm.network "public_network", ip: node_ip
+
+      node.vm.provider "vmware_desktop" do |v|
+        v.vmx["displayName"] = node_name
+        v.vmx["memsize"]     = RAM_MB.to_s
+        v.vmx["numvcpus"]    = VCPUS.to_s
+        v.vmx["vhv.enable"]  = "TRUE"
+
+        disk_path = "./disks/#{node_name}-osd.vmdk"
+        v.vmx["nvme0:1.present"]  = "TRUE"
+        v.vmx["nvme0:1.fileName"] = File.expand_path(disk_path)
+
+        unless File.exist?(disk_path)
+          require 'fileutils'
+          FileUtils.mkdir_p("./disks")
+          vdiskmanager = "C:\\Program Files (x86)\\VMware\\VMware Workstation\\vmware-vdiskmanager.exe"
+          if File.exist?(vdiskmanager)
+            system("\"#{vdiskmanager}\" -c -s #{CEPH_DISK_GB}GB -a lsilogic -t 0 \"#{disk_path}\"")
+          end
+        end
+      end
+
+      # Étape 1 : Installation des paquets Proxmox VE
+      node.vm.provision "shell",
+        path: "install_proxmox_ve.sh",
+        args: [node_name, SUBNET_PREFIX, START_IP.to_s, NODE_COUNT.to_s, ROOT_PASSWORD]
+
+      # Étape 2 : Redémarrage sur le noyau Proxmox
+      node.vm.provision "shell", inline: "reboot", reboot: true
+
+      # Étape 3 : Création et jonction au cluster (uniquement si NODE_COUNT > 1)
+      if NODE_COUNT > 1
+        node.vm.provision "shell",
+          path: "setup_cluster.sh",
+          args: [i.to_s, master_ip, CLUSTER_NAME, ROOT_PASSWORD]
+      end
+    end
+  end
+end

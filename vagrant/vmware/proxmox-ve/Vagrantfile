@@ -1,0 +1,44 @@
+Vagrant.configure("2") do |config|
+  config.vm.box = "bento/debian-12"
+  config.vm.hostname = "pve-lab.local"
+
+  # Réseau en mode Pont (Bridged)
+  config.vm.network "public_network", ip: "192.168.1.50"
+
+  config.vm.provider "vmware_desktop" do |v|
+    v.vmx["memsize"] = "4096"       # 8192 recommandé si vous lancez des VMs dedans
+    v.vmx["numvcpus"] = "2"         # 4 vCPU recommandé
+    v.vmx["vhv.enable"] = "TRUE"    # Virtualisation imbriquée (VT-x / AMD-V)
+  end
+
+  config.vm.provision "shell", inline: <<-SHELL
+    export DEBIAN_FRONTEND=noninteractive
+
+    # 1. Définir le mot de passe root pour la connexion WebUI (https://192.168.1.50:8006)
+    echo "root:proxmox" | chpasswd
+
+    # 2. Configuration /etc/hosts
+    sed -i '/127.0.1.1/d' /etc/hosts
+    echo "192.168.1.50 pve-lab.local pve-lab" >> /etc/hosts
+
+    # 3. Ajout du vrai dépôt Proxmox VE 8 (Bookworm) et de sa clé GPG
+    echo "deb [arch=amd64] http://proxmox.com bookworm pve-no-subscription" > /etc/apt/sources.list.d/pve-install-repo.list
+    wget -q https://proxmox.com -O /etc/apt/trusted.gpg.d/proxmox-release-bookworm.gpg
+
+    # 4. Mise à jour et installation du noyau Proxmox d'abord
+    apt-get update && apt-get full-upgrade -y
+    apt-get install -y proxmox-default-kernel
+
+    # 5. Installation de Proxmox VE (postfix configuré en mode local pour éviter tout blocage)
+    echo "postfix postfix/mailname string pve-lab.local" | debconf-set-selections
+    echo "postfix postfix/main_mailer_type string 'Local only'" | debconf-set-selections
+    apt-get install -y proxmox-ve postfix open-iscsi chrony
+
+    # 6. Suppression du noyau Debian standard et de os-prober
+    apt-get remove -y linux-image-amd64 'linux-image-6.1*' os-prober
+    update-grub
+  SHELL
+
+  # Redémarrage nécessaire pour charger le noyau Proxmox
+  config.vm.provision "shell", inline: "reboot", reboot: true
+end
