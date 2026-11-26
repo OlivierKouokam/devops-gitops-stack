@@ -1,0 +1,55 @@
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+
+Vagrant.configure("2") do |config|
+  config.vm.box = "bento/ubuntu-24.04"
+  config.vm.box_version = "202510.26.0"
+
+  # Augmenter le délai d'attente global au cas où
+  config.vm.boot_timeout = 300
+
+  # Nœud argocd-hub
+  argocd_hub_ip = "192.168.60.80"
+  config.vm.define "argocd-hub" do |argocd_hub|
+    argocd_hub.vm.hostname = "argocd-hub"
+    argocd_hub.vm.network "private_network", ip: argocd_hub_ip
+
+    argocd_hub.vm.provider "vmware_desktop" do |vmware|
+      vmware.vmx["displayName"] = "argocd-hub"
+      vmware.vmx["memsize"] = "4096"
+      vmware.vmx["numvcpus"] = "2"
+      # Activer la virtualisation imbriquée (utile pour k3s/conteneurs)
+      vmware.vmx["vhv.enable"] = "TRUE"
+    end
+
+    argocd_hub.vm.provision :shell do |shell|
+      shell.path = "install_argocd_multi_node.sh"
+      shell.args = ["argocd-hub", argocd_hub_ip]
+    end
+  end
+
+  # Nœuds argocd-clusters
+  argocd_clusters = 2
+  ram_argocd_cluster = "2048"
+  cpu_argocd_cluster = "2"
+  
+  (1..argocd_clusters).each do |i|
+    argocd_cluster_ip = "192.168.60.#{80 + i}"
+    config.vm.define "argocd-cluster#{i}" do |argocd_cluster|
+      argocd_cluster.vm.network "private_network", ip: argocd_cluster_ip
+      argocd_cluster.vm.hostname = "argocd-cluster#{i}"
+      
+      argocd_cluster.vm.provider "vmware_desktop" do |vmware|
+        vmware.vmx["displayName"] = "argocd-cluster#{i}"
+        vmware.vmx["memsize"] = ram_argocd_cluster
+        vmware.vmx["numvcpus"] = cpu_argocd_cluster
+        vmware.vmx["vhv.enable"] = "TRUE"
+      end
+      
+      argocd_cluster.vm.provision :shell do |shell|
+        shell.path = "install_argocd_multi_node.sh"
+        shell.args = ["argocd-cluster#{i}", argocd_cluster_ip]
+      end
+    end
+  end  
+end
